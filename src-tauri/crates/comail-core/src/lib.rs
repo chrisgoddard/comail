@@ -373,7 +373,7 @@ impl Core {
         }
         match core
             .db
-            .write(repo::messages::requeue_misdecoded_bodies)
+            .write(repo::messages::requeue_misdecoded_bodies_once)
             .await
         {
             Ok(ids) if !ids.is_empty() => tracing::info!(
@@ -388,7 +388,7 @@ impl Core {
         }
         match core
             .db
-            .write(repo::messages::repair_escaped_html_snippets)
+            .write(repo::messages::repair_escaped_html_snippets_once)
             .await
         {
             Ok(ids) if !ids.is_empty() => {
