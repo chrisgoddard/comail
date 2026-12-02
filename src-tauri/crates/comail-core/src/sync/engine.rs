@@ -1696,6 +1696,21 @@ async fn run_cycle(
         if let Err(e) =
             sync_folder(ctx, config, session, folder, heavy, hist_tx, inbox_baseline).await
         {
+            if imap::is_nonexistent_mailbox(&e) {
+                let fid = folder.id;
+                let pruned = ctx
+                    .db
+                    .write(move |conn| repo::folders::prune_if_empty(conn, account_id, fid))
+                    .await
+                    .unwrap_or(false);
+                tracing::warn!(
+                    account_id,
+                    folder = %folder.imap_name,
+                    pruned,
+                    "folder no longer exists on server; skipping: {e}"
+                );
+                continue;
+            }
             tracing::warn!(folder = %folder.imap_name, "folder sync failed: {e}");
             return Err(e); // connection likely broken; reconnect
         }
@@ -1729,11 +1744,13 @@ async fn discover_folders(
     let trash_hints = behavior.trash_name_hints();
     ctx.db
         .write(move |conn| {
+            let mut present_names = Vec::with_capacity(remote.len());
             for rf in &remote {
                 let role = crate::sync::folder_map::detect_role_with_hints(rf, trash_hints);
                 if !crate::sync::folder_map::should_sync(rf, role.map(|detected| detected.role)) {
                     continue;
                 }
+                present_names.push(rf.name.as_str());
                 repo::folders::upsert_detected(
                     conn,
                     account_id,
@@ -1743,6 +1760,14 @@ async fn discover_folders(
                 )?;
             }
             repo::folders::normalize_roles(conn, Some(account_id))?;
+            let pruned = repo::folders::prune_missing_empty(conn, account_id, &present_names)?;
+            if !pruned.is_empty() {
+                tracing::info!(
+                    account_id,
+                    pruned = ?pruned,
+                    "pruned stale empty server folders"
+                );
+            }
             crate::trash::repair_legacy_trash_intent(conn)?;
             Ok(())
         })
@@ -2281,6 +2306,22 @@ async fn run_history_backfill(
                         progressed = true;
                         // New headers mean new missing bodies.
                         let _ = pool_tx.send(());
+                    }
+                    Err(e) if imap::is_nonexistent_mailbox(&e) => {
+                        let fid = folder.id;
+                        let pruned = ctx
+                            .db
+                            .write(move |conn| repo::folders::prune_if_empty(conn, account_id, fid))
+                            .await
+                            .unwrap_or(false);
+                        tracing::warn!(
+                            account_id,
+                            folder = %folder.imap_name,
+                            pruned,
+                            error = %e,
+                            "history backfill: folder no longer exists on server; skipping",
+                        );
+                        failed_folders.insert(folder.id);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -5093,9 +5134,25 @@ async fn fetch_body_chunk(
         name == &chunk.folder_name && *uid_validity == chunk.uid_validity
     });
     if !selected_matches {
-        let mailbox = imap::select(session, &chunk.folder_name)
-            .await
-            .map_err(BodyChunkError::Reconnect)?;
+        let mailbox = match imap::select(session, &chunk.folder_name).await {
+            Ok(mailbox) => mailbox,
+            Err(e) if imap::is_nonexistent_mailbox(&e) => {
+                // RFC 3501 §6.3.1: a failed SELECT returns the session to the
+                // authenticated state, so no mailbox remains selected.
+                *selected = None;
+                tracing::warn!(
+                    folder_id = chunk.folder_id,
+                    folder = %chunk.folder_name,
+                    error = %e,
+                    "body backfill: folder no longer exists on server; skipping queued rows"
+                );
+                skip.lock()
+                    .unwrap()
+                    .extend(chunk.items.iter().map(|(message_id, _)| *message_id));
+                return Ok(0);
+            }
+            Err(e) => return Err(BodyChunkError::Reconnect(e)),
+        };
         if mailbox.uid_validity != chunk.uid_validity {
             tracing::warn!(
                 folder_id = chunk.folder_id,
