@@ -399,3 +399,64 @@ pub fn reset_uid_mappings(conn: &Connection, id: i64) -> Result<()> {
     )?;
     Ok(())
 }
+
+/// Remove a single folder row only when it is non-INBOX, holds no cached
+/// messages, is not a snooze restore target, and is not referenced by any
+/// active/failed pending action.
+pub fn prune_if_empty(conn: &Connection, account_id: i64, folder_id: i64) -> Result<bool> {
+    let deleted = conn.execute(
+        "DELETE FROM folders
+         WHERE id = ?1
+           AND account_id = ?2
+           AND UPPER(imap_name) <> 'INBOX'
+           AND COALESCE(role, '') <> 'inbox'
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id = folders.id)
+           AND NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.orig_folder_id = folders.id)
+           AND NOT EXISTS (
+               SELECT 1 FROM pending_actions p
+               WHERE p.account_id = folders.account_id
+                 AND p.state IN ('pending', 'inflight', 'failed')
+                 AND json_valid(p.payload)
+                 AND (
+                     json_extract(p.payload, '$.folderId') = folders.id
+                     OR json_extract(p.payload, '$.srcFolderId') = folders.id
+                     OR json_extract(p.payload, '$.targetFolderId') = folders.id
+                     OR json_extract(p.payload, '$.trashFolderId') = folders.id
+                 )
+           )",
+        params![folder_id, account_id],
+    )?;
+    Ok(deleted > 0)
+}
+
+/// Prune local folders that no longer appear in a complete server `LIST`.
+/// Refuses to prune anything unless `present_imap_names` contains `INBOX`,
+/// guarding against partial or truncated server folder listings. Folders that
+/// still own cached messages, snoozes, or active pending actions are kept.
+pub fn prune_missing_empty(
+    conn: &Connection,
+    account_id: i64,
+    present_imap_names: &[&str],
+) -> Result<Vec<String>> {
+    if !present_imap_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("INBOX"))
+    {
+        return Ok(Vec::new());
+    }
+    let present: std::collections::HashSet<&str> = present_imap_names.iter().copied().collect();
+    let local = list(conn, Some(account_id))?;
+    let mut pruned = Vec::new();
+    for folder in local {
+        if folder.imap_name.eq_ignore_ascii_case("INBOX")
+            || present.contains(folder.imap_name.as_str())
+        {
+            continue;
+        }
+        if prune_if_empty(conn, account_id, folder.id)? {
+            pruned.push(folder.imap_name);
+        }
+    }
+    pruned.sort();
+    Ok(pruned)
+}

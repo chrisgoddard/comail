@@ -522,3 +522,81 @@ fn skipped_folders_and_their_messages_are_found() {
     assert!(!message_in_skipped_folder(&c, 3).unwrap());
     assert!(!message_in_skipped_folder(&c, 99).unwrap(), "gone");
 }
+
+#[test]
+fn prune_missing_empty_removes_only_empty_unreferenced_stale_folders() {
+    let c = seed(true);
+    let inbox = by_role(&c, 1, roles::INBOX).unwrap().unwrap().id;
+    let kept_present = upsert(&c, 1, "EdgePath/Newsletters", Some("/"), None).unwrap();
+    let stale_empty = upsert(&c, 1, "EdgePath/Mailing Lists", Some("/"), None).unwrap();
+    let stale_empty_2 = upsert(&c, 1, "Follow up", Some("/"), None).unwrap();
+    let stale_with_mail = upsert(&c, 1, "Renamed Label", Some("/"), None).unwrap();
+    let stale_with_snooze = upsert(&c, 1, "Snooze Orig", Some("/"), None).unwrap();
+    let stale_with_pending = upsert(&c, 1, "Pending Target", Some("/"), None).unwrap();
+    let stale_with_done = upsert(&c, 1, "Done Action Folder", Some("/"), None).unwrap();
+
+    // Seed a cached message in stale_with_mail.
+    c.execute(
+        "INSERT INTO messages (account_id, folder_id, uid, subject, date)
+         VALUES (1, ?1, 10, 'keep me', 1000)",
+        params![stale_with_mail],
+    )
+    .unwrap();
+
+    // Seed a snooze pointing to stale_with_snooze.
+    let (snoozed_thread, _) = testutil::seed_message(&c, "a@test.dev", "Snoozed", false);
+    c.execute(
+        "INSERT INTO snoozes (thread_id, account_id, wake_at, orig_folder_id)
+         VALUES (?1, 1, 9999, ?2)",
+        params![snoozed_thread, stale_with_snooze],
+    )
+    .unwrap();
+
+    // Seed an active pending_actions row referencing stale_with_pending (targetFolderId),
+    // and a finished ('done') pending_actions row referencing stale_with_done.
+    c.execute(
+        "INSERT INTO pending_actions (account_id, kind, payload, state, created_at)
+         VALUES (1, 'move', ?1, 'pending', 1000)",
+        params![format!(
+            r#"{{"srcFolderId":{inbox},"targetFolderId":{stale_with_pending}}}"#
+        )],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO pending_actions (account_id, kind, payload, state, created_at)
+         VALUES (1, 'mark_read', ?1, 'done', 1000)",
+        params![format!(r#"{{"folderId":{stale_with_done},"uid":1}}"#)],
+    )
+    .unwrap();
+
+    // Partial LIST missing INBOX must refuse to prune anything.
+    let partial = prune_missing_empty(&c, 1, &["EdgePath/Newsletters"]).unwrap();
+    assert!(
+        partial.is_empty(),
+        "partial LIST without INBOX must not prune"
+    );
+    assert!(get(&c, stale_empty).unwrap().is_some());
+
+    // Complete LIST prunes only empty unreferenced stale folders (including ones with only done actions).
+    let pruned = prune_missing_empty(&c, 1, &["INBOX", "EdgePath/Newsletters"]).unwrap();
+    assert_eq!(
+        pruned,
+        vec![
+            "Done Action Folder".to_string(),
+            "EdgePath/Mailing Lists".to_string(),
+            "Follow up".to_string(),
+        ]
+    );
+    assert!(get(&c, inbox).unwrap().is_some());
+    assert!(get(&c, kept_present).unwrap().is_some());
+    assert!(get(&c, stale_empty).unwrap().is_none());
+    assert!(get(&c, stale_empty_2).unwrap().is_none());
+    assert!(get(&c, stale_with_done).unwrap().is_none());
+    assert!(get(&c, stale_with_mail).unwrap().is_some());
+    assert!(get(&c, stale_with_snooze).unwrap().is_some());
+    assert!(get(&c, stale_with_pending).unwrap().is_some());
+
+    // INBOX itself can never be pruned even via direct prune_if_empty.
+    assert!(!prune_if_empty(&c, 1, inbox).unwrap());
+    assert!(get(&c, inbox).unwrap().is_some());
+}

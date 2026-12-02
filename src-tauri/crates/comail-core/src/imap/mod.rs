@@ -182,6 +182,33 @@ pub fn unparseable_response(error: &CoreError) -> Option<Option<u32>> {
     )
 }
 
+/// True when `error` is an IMAP `NO` response indicating that the requested
+/// mailbox does not exist on the server (RFC 5530 `[NONEXISTENT]` or standard
+/// provider equivalents). The IMAP session stays authenticated and usable, so
+/// callers can skip or prune the stale folder instead of dropping the
+/// connection and aborting the sync cycle.
+pub fn is_nonexistent_mailbox(error: &CoreError) -> bool {
+    let CoreError::Imap(text) = error.underlying() else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    if !lower.starts_with("no response:") {
+        return false;
+    }
+    if lower.contains("code: some(nonexistent)") || lower.contains("[nonexistent]") {
+        return true;
+    }
+    // When the server supplied a different RFC response code (for example
+    // TRYCREATE or NOPERM), do not guess from the free-form info text.
+    if lower.contains("code: some(") || lower.contains("[trycreate]") {
+        return false;
+    }
+    lower.contains("unknown mailbox")
+        || lower.contains("mailbox doesn't exist")
+        || lower.contains("mailbox does not exist")
+        || lower.contains("no such mailbox")
+}
+
 pub use crate::mail_tls::{tls_connector, tls_insecure};
 
 #[derive(Clone)]
@@ -1824,5 +1851,56 @@ mod tests {
         // `FETCH 1,*` is an error in an empty folder, so nothing is sent.
         assert_eq!(super::uid_bounds(&mut session, 0).await.unwrap(), None);
         assert_eq!(server.await.unwrap()[1..], ["FETCH 1,* (UID)"]);
+    }
+
+    #[tokio::test]
+    async fn selects_classify_nonexistent_mailbox_without_false_positives() {
+        let missing_replies = [
+            "$TAG NO [NONEXISTENT] Unknown Mailbox: EdgePath/Mailing Lists (now in authenticated state) (Failure)\r\n",
+            "$TAG NO [NONEXISTENT] Mailbox doesn't exist: Follow up\r\n",
+            "$TAG NO Mailbox does not exist\r\n",
+            "$TAG NO No such mailbox\r\n",
+        ];
+        for reply in missing_replies {
+            let (mut session, _server) =
+                scripted(vec!["$TAG OK logged in\r\n".into(), reply.into()]).await;
+            let err = session
+                .select("Follow up")
+                .await
+                .map_err(super::imap_error)
+                .unwrap_err();
+            assert!(
+                super::is_nonexistent_mailbox(&err),
+                "expected missing-mailbox match for {reply:?}, got {err}"
+            );
+        }
+
+        let non_missing_replies = [
+            "$TAG NO [TRYCREATE] Mailbox does not exist\r\n",
+            "$TAG NO [NOPERM] Permission denied\r\n",
+            "$TAG NO [OVERQUOTA] Quota exceeded\r\n",
+            "$TAG NO [UNAVAILABLE] Temporary failure\r\n",
+            "$TAG BAD Syntax error\r\n",
+        ];
+        for reply in non_missing_replies {
+            let (mut session, _server) =
+                scripted(vec!["$TAG OK logged in\r\n".into(), reply.into()]).await;
+            let err = session
+                .select("Follow up")
+                .await
+                .map_err(super::imap_error)
+                .unwrap_err();
+            assert!(
+                !super::is_nonexistent_mailbox(&err),
+                "unexpected missing-mailbox match for {reply:?}, got {err}"
+            );
+        }
+
+        assert!(!super::is_nonexistent_mailbox(&CoreError::Network(
+            "no response: [NONEXISTENT]".into()
+        )));
+        assert!(!super::is_nonexistent_mailbox(&CoreError::Tls(
+            "invalid cert".into()
+        )));
     }
 }
