@@ -197,16 +197,20 @@ struct XOAuth2Authenticator {
     sent_initial: bool,
 }
 
-/// Exchange Online sometimes accepts the OAuth identity but fails to attach
-/// the resulting IMAP session to the mailbox, returning this exact response.
-/// That is a transient mailbox/backend failure, not evidence that the refresh
-/// token was revoked. Keep it out of `Auth` so the sync actor uses its normal
-/// reconnect backoff instead of pausing indefinitely in `needs_reauth`.
+/// Transient XOAUTH2 failures that are not evidence of a revoked refresh token:
+/// - Exchange Online sometimes accepts the OAuth identity but fails to attach
+///   the resulting IMAP session to the mailbox ("User is authenticated but not
+///   connected.").
+/// - Gmail rejects new IMAP sessions during temporary command/bandwidth
+///   throttling ("Account exceeded command or bandwidth limits.").
+///
+/// Keep these out of `Auth` so the sync actor uses its normal reconnect backoff
+/// instead of pausing indefinitely in `needs_reauth`.
 fn xoauth2_error(detail: String) -> CoreError {
     let message = format!("imap xoauth2: {detail}");
-    if detail
-        .to_ascii_lowercase()
-        .contains("user is authenticated but not connected")
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("user is authenticated but not connected")
+        || lower.contains("account exceeded command or bandwidth limits")
     {
         CoreError::Imap(message)
     } else {
@@ -1824,5 +1828,30 @@ mod tests {
         // `FETCH 1,*` is an error in an empty folder, so nothing is sent.
         assert_eq!(super::uid_bounds(&mut session, 0).await.unwrap(), None);
         assert_eq!(server.await.unwrap()[1..], ["FETCH 1,* (UID)"]);
+    }
+
+    #[test]
+    fn xoauth2_error_keeps_transient_rate_limit_out_of_needs_reauth() {
+        let gmail_quota = super::xoauth2_error(
+            r#"no response: code: Some(Alert), info: Some("Account exceeded command or bandwidth limits. (Failure)")"#.into(),
+        );
+        assert!(
+            matches!(gmail_quota, CoreError::Imap(_)),
+            "Gmail bandwidth limit must retry via Imap backoff, got {gmail_quota:?}"
+        );
+
+        let exchange = super::xoauth2_error(
+            r#"no response: code: None, info: Some("User is authenticated but not connected.")"#
+                .into(),
+        );
+        assert!(matches!(exchange, CoreError::Imap(_)));
+
+        let revoked = super::xoauth2_error(
+            r#"no response: code: Some(AuthenticationFailed), info: Some("Invalid credentials (Failure)")"#.into(),
+        );
+        assert!(
+            matches!(revoked, CoreError::Auth(_)),
+            "real auth rejection must still trigger Auth/needs_reauth, got {revoked:?}"
+        );
     }
 }
