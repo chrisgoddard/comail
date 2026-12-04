@@ -303,6 +303,47 @@ pub fn set_last_seen_uid(conn: &Connection, id: i64, uid: i64) -> Result<()> {
     Ok(())
 }
 
+/// Self-heal an impossible watermark (`last_seen_uid >= server_uid_next`) when
+/// the server returned an authoritative `UIDNEXT` (RFC 3501: every existing UID
+/// in a mailbox is strictly `< UIDNEXT`). Clamps `last_seen_uid` to
+/// `server_uid_next - 1`, keeps `backfill_cursor` within `server_uid_next`, and
+/// schedules `header_repair_after = 0` (preserving any in-progress cursor) so
+/// skipped messages are recovered on the next reconciliation pass.
+///
+/// Returns the previous `last_seen_uid` when clamped.
+pub fn clamp_overshot_watermark(
+    conn: &Connection,
+    id: i64,
+    server_uid_next: i64,
+) -> Result<Option<i64>> {
+    if server_uid_next < 1 {
+        return Ok(None);
+    }
+    let previous: Option<i64> = conn
+        .query_row(
+            "SELECT last_seen_uid FROM folders WHERE id = ?1 AND last_seen_uid >= ?2",
+            params![id, server_uid_next],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let clamped = server_uid_next.saturating_sub(1);
+    conn.execute(
+        "UPDATE folders
+         SET last_seen_uid = ?2,
+             backfill_cursor = CASE
+                 WHEN backfill_cursor IS NOT NULL AND backfill_cursor > ?3 THEN ?3
+                 ELSE backfill_cursor
+             END,
+             header_repair_after = COALESCE(header_repair_after, 0)
+         WHERE id = ?1",
+        params![id, clamped, server_uid_next],
+    )?;
+    Ok(Some(previous))
+}
+
 pub fn set_backfill(conn: &Connection, id: i64, cursor: Option<i64>, done: bool) -> Result<()> {
     conn.execute(
         "UPDATE folders SET backfill_cursor = ?2, backfill_done = ?3 WHERE id = ?1",

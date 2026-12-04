@@ -1774,6 +1774,33 @@ async fn discover_folders(
         .await
 }
 
+fn apply_selected_uid_state(
+    conn: &mut rusqlite::Connection,
+    fid: i64,
+    expected_uidvalidity: Option<i64>,
+    observed_uidvalidity: Option<i64>,
+    authoritative_uid_next: Option<i64>,
+    effective_uid_next: Option<i64>,
+) -> Result<(Folder, Option<i64>)> {
+    let tx = conn.transaction()?;
+    let current =
+        repo::folders::get(&tx, fid)?.ok_or_else(|| CoreError::NotFound("folder".into()))?;
+    if current.uidvalidity != observed_uidvalidity {
+        require_epoch(&tx, fid, expected_uidvalidity)?;
+        if current.uidvalidity.is_some() || current.last_seen_uid > 0 {
+            repo::folders::reset_uid_mappings(&tx, fid)?;
+        }
+    }
+    let clamped_from = match authoritative_uid_next {
+        Some(server_next) => repo::folders::clamp_overshot_watermark(&tx, fid, server_next)?,
+        None => None,
+    };
+    repo::folders::set_uid_state(&tx, fid, observed_uidvalidity, effective_uid_next, None)?;
+    let fresh = repo::folders::get(&tx, fid)?.unwrap();
+    tx.commit()?;
+    Ok((fresh, clamped_from))
+}
+
 async fn sync_folder(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -1811,25 +1838,24 @@ async fn sync_folder(
     let fid = folder.id;
     let expected = folder.uidvalidity;
     let observed = selected.uid_validity;
+    let authoritative_uid_next = selected.uid_next;
     let next = uid_next;
-    let fresh_folder = ctx
+    let (fresh_folder, clamped_from) = ctx
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
-            let current = repo::folders::get(&tx, fid)?
-                .ok_or_else(|| CoreError::NotFound("folder".into()))?;
-            if current.uidvalidity != observed {
-                require_epoch(&tx, fid, expected)?;
-                if current.uidvalidity.is_some() || current.last_seen_uid > 0 {
-                    repo::folders::reset_uid_mappings(&tx, fid)?;
-                }
-            }
-            repo::folders::set_uid_state(&tx, fid, observed, next, None)?;
-            let fresh = repo::folders::get(&tx, fid)?.unwrap();
-            tx.commit()?;
-            Ok(fresh)
+            apply_selected_uid_state(conn, fid, expected, observed, authoritative_uid_next, next)
         })
         .await?;
+    if let Some(previous) = clamped_from {
+        tracing::warn!(
+            account_id,
+            folder_id = fid,
+            folder = %folder.imap_name,
+            previous_last_seen_uid = previous,
+            uid_next = authoritative_uid_next,
+            "clamped overshot last_seen_uid to server UIDNEXT - 1; scheduled header repair"
+        );
+    }
 
     if is_inbox
         && inbox_baseline
@@ -3077,6 +3103,108 @@ mod uid_range_tests {
         // An empty folder has no history; unknown bounds keep the walk to 1.
         assert_eq!(history_floor(1_694_642_959, 0, None), 1_694_642_959);
         assert_eq!(history_floor(5_000, 12, None), 1);
+    }
+
+    #[test]
+    fn overshot_last_seen_uid_clamps_to_authoritative_uidnext_and_schedules_repair() {
+        let mut conn = crate::db::testutil::conn();
+        crate::db::testutil::seed_account(&conn);
+        conn.execute(
+            "UPDATE folders
+             SET uidvalidity = 1, uidnext = 66304, last_seen_uid = 69547,
+                 backfill_cursor = 70000, backfill_done = 1, header_repair_after = NULL
+             WHERE id = 1",
+            [],
+        )
+        .unwrap();
+
+        // Omitting authoritative UIDNEXT (e.g. Coremail fallback) must not clamp.
+        let (unchanged, clamped) =
+            super::apply_selected_uid_state(&mut conn, 1, Some(1), Some(1), None, Some(66304))
+                .unwrap();
+        assert_eq!(clamped, None);
+        assert_eq!(unchanged.last_seen_uid, 69547);
+
+        // Invalid non-positive server UIDNEXT must not clamp.
+        let (unchanged, clamped) =
+            super::apply_selected_uid_state(&mut conn, 1, Some(1), Some(1), Some(0), Some(0))
+                .unwrap();
+        assert_eq!(clamped, None);
+        assert_eq!(unchanged.last_seen_uid, 69547);
+
+        // Authoritative server UIDNEXT lower than or equal to last_seen_uid self-heals.
+        let (healed, clamped) = super::apply_selected_uid_state(
+            &mut conn,
+            1,
+            Some(1),
+            Some(1),
+            Some(66304),
+            Some(66304),
+        )
+        .unwrap();
+        assert_eq!(clamped, Some(69547));
+        assert_eq!(healed.last_seen_uid, 66303);
+        assert_eq!(healed.backfill_cursor, Some(66304));
+        let repair_after: Option<i64> = conn
+            .query_row(
+                "SELECT header_repair_after FROM folders WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(repair_after, Some(0));
+
+        // Already-in-progress header_repair_after must be preserved if clamped again.
+        conn.execute(
+            "UPDATE folders SET last_seen_uid = 67000, header_repair_after = 50000 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let (rehealed, clamped) = super::apply_selected_uid_state(
+            &mut conn,
+            1,
+            Some(1),
+            Some(1),
+            Some(66304),
+            Some(66304),
+        )
+        .unwrap();
+        assert_eq!(clamped, Some(67000));
+        assert_eq!(rehealed.last_seen_uid, 66303);
+        let repair_after: Option<i64> = conn
+            .query_row(
+                "SELECT header_repair_after FROM folders WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(repair_after, Some(50000));
+
+        // Healthy folder (last_seen_uid < uidnext) stays untouched and does not schedule repair.
+        conn.execute(
+            "UPDATE folders SET last_seen_uid = 66303, header_repair_after = NULL WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let (healthy, clamped) = super::apply_selected_uid_state(
+            &mut conn,
+            1,
+            Some(1),
+            Some(1),
+            Some(66304),
+            Some(66304),
+        )
+        .unwrap();
+        assert_eq!(clamped, None);
+        assert_eq!(healthy.last_seen_uid, 66303);
+        let repair_after: Option<i64> = conn
+            .query_row(
+                "SELECT header_repair_after FROM folders WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(repair_after, None);
     }
 }
 
