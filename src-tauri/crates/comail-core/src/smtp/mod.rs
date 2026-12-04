@@ -4,12 +4,17 @@ use crate::error::{CoreError, Result};
 use crate::models::AccountConfig;
 use lettre::address::Envelope;
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
-use lettre::transport::smtp::client::{AsyncSmtpConnection, Tls};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, AsyncTokioStream, Tls};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 use lettre::{Executor, Tokio1Executor};
 use std::error::Error as _;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::{Duration, timeout};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -20,34 +25,229 @@ pub enum SmtpAuth {
 }
 
 fn tls_config(cfg: &AccountConfig) -> Result<Tls> {
-    use lettre::transport::smtp::client::{Certificate, CertificateStore, TlsParameters};
+    use lettre::transport::smtp::client::TlsParameters;
 
     let mut params = TlsParameters::builder(cfg.smtp_host.clone());
-    if let Some(pem) = &cfg.trusted_certificate {
-        params = params.certificate_store(CertificateStore::None);
-        for cert in crate::mail_tls::certificates(pem)? {
-            params = params.add_root_certificate(
-                Certificate::from_der(cert.as_ref().to_vec())
-                    .map_err(|_| CoreError::Tls("invalid trust certificate".into()))?,
-            );
-        }
-    } else if crate::imap::tls_insecure() {
+    if crate::imap::tls_insecure() {
         params = params
             .dangerous_accept_invalid_certs(true)
             .dangerous_accept_invalid_hostnames(true);
     }
-    // Enabling lettre's native backend must not change existing accounts.
-    let params = if cfg.trusted_certificate.is_some() {
-        params.build_native()
-    } else {
-        params.build_rustls()
-    }
-    .map_err(|e| CoreError::Smtp(e.to_string()))?;
+    let params = params
+        .build_rustls()
+        .map_err(|e| CoreError::Smtp(e.to_string()))?;
     Ok(if cfg.smtp_port == 465 {
         Tls::Wrapper(params)
     } else {
         Tls::Required(params)
     })
+}
+
+/// Wrapper around `mail_tls::SecureStream` for `AsyncSmtpConnection::connect_with_transport`.
+///
+/// After a STARTTLS upgrade, RFC 3207 servers expect an encrypted `EHLO`
+/// immediately without sending a second `220` greeting, whereas lettre's
+/// `connect_with_transport` always reads a `220` banner before sending `EHLO`.
+/// Supplying a one-shot synthetic `220` satisfies that banner read while
+/// keeping every real command (`EHLO`, `AUTH`, `MAIL`, ...) on the TLS stream.
+#[derive(Debug)]
+struct TrustedSmtpStream {
+    inner: crate::mail_tls::SecureStream,
+    peer_addr: SocketAddr,
+    prefix: &'static [u8],
+}
+
+impl TrustedSmtpStream {
+    fn new(
+        inner: crate::mail_tls::SecureStream,
+        peer_addr: SocketAddr,
+        prefix: &'static [u8],
+    ) -> Self {
+        Self {
+            inner,
+            peer_addr,
+            prefix,
+        }
+    }
+}
+
+impl AsyncTokioStream for TrustedSmtpStream {
+    fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.peer_addr)
+    }
+}
+
+impl AsyncRead for TrustedSmtpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix[..take]);
+            self.prefix = &self.prefix[take..];
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TrustedSmtpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Read one bounded SMTP reply (`XYZ ...` or multi-line `XYZ-...` ending in `XYZ ...`).
+async fn read_smtp_reply(reader: &mut BufReader<TcpStream>) -> Result<(u16, Vec<String>)> {
+    const MAX_REPLY_BYTES: usize = 64 * 1024;
+    let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut expected_code: Option<u16> = None;
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| CoreError::Network(format!("SMTP read: {e}")))?;
+        if read == 0 {
+            return Err(CoreError::Network(
+                "SMTP connection closed during STARTTLS negotiation".into(),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(read);
+        if total_bytes > MAX_REPLY_BYTES {
+            return Err(CoreError::Smtp("SMTP reply exceeded size limit".into()));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+            return Err(CoreError::Smtp("malformed SMTP reply".into()));
+        }
+        let code: u16 = trimmed[..3]
+            .parse()
+            .map_err(|_| CoreError::Smtp("malformed SMTP status code".into()))?;
+        if let Some(prev) = expected_code {
+            if prev != code {
+                return Err(CoreError::Smtp("mismatched multi-line SMTP reply".into()));
+            }
+        } else {
+            expected_code = Some(code);
+        }
+        let sep = bytes.get(3).copied();
+        let text = trimmed.get(4..).unwrap_or("").to_string();
+        lines.push(text);
+        match sep {
+            Some(b'-') => continue,
+            Some(b' ') | None => return Ok((code, lines)),
+            _ => return Err(CoreError::Smtp("malformed SMTP reply separator".into())),
+        }
+    }
+}
+
+/// Perform RFC 3207 STARTTLS negotiation before upgrading the TCP stream to TLS.
+async fn negotiate_starttls(tcp: TcpStream, hello_name: &ClientId) -> Result<TcpStream> {
+    let mut reader = BufReader::new(tcp);
+    let (code, _) = read_smtp_reply(&mut reader).await?;
+    if code != 220 {
+        return Err(CoreError::Tls(format!(
+            "SMTP server rejected greeting before STARTTLS (code {code})"
+        )));
+    }
+    let ehlo = format!("EHLO {hello_name}\r\n");
+    reader
+        .get_mut()
+        .write_all(ehlo.as_bytes())
+        .await
+        .map_err(|e| CoreError::Network(format!("SMTP EHLO write: {e}")))?;
+    reader
+        .get_mut()
+        .flush()
+        .await
+        .map_err(|e| CoreError::Network(format!("SMTP EHLO flush: {e}")))?;
+    let (code, caps) = read_smtp_reply(&mut reader).await?;
+    if code != 250 {
+        return Err(CoreError::Tls(format!(
+            "SMTP server rejected EHLO before STARTTLS (code {code})"
+        )));
+    }
+    let supports_starttls = caps.iter().any(|cap| {
+        cap.split_ascii_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("STARTTLS"))
+    });
+    if !supports_starttls {
+        return Err(CoreError::Tls(
+            "SMTP server does not support STARTTLS".into(),
+        ));
+    }
+    reader
+        .get_mut()
+        .write_all(b"STARTTLS\r\n")
+        .await
+        .map_err(|e| CoreError::Network(format!("SMTP STARTTLS write: {e}")))?;
+    reader
+        .get_mut()
+        .flush()
+        .await
+        .map_err(|e| CoreError::Network(format!("SMTP STARTTLS flush: {e}")))?;
+    let (code, _) = read_smtp_reply(&mut reader).await?;
+    if code != 220 {
+        return Err(CoreError::Tls(format!(
+            "SMTP server rejected STARTTLS (code {code})"
+        )));
+    }
+    // Reject buffered plaintext trailing the STARTTLS reply (response injection).
+    if !reader.buffer().is_empty() {
+        return Err(CoreError::Tls(
+            "unexpected plaintext data after SMTP STARTTLS reply".into(),
+        ));
+    }
+    Ok(reader.into_inner())
+}
+
+async fn connect_with_trusted_certificate(
+    cfg: &AccountConfig,
+    pem: &str,
+) -> Result<AsyncSmtpConnection> {
+    let connector = crate::mail_tls::connector(Some(pem))?;
+    let hello_name = ClientId::default();
+    let tcp = TcpStream::connect((cfg.smtp_host.as_str(), cfg.smtp_port))
+        .await
+        .map_err(|e| {
+            CoreError::Network(format!("connect {}:{}: {e}", cfg.smtp_host, cfg.smtp_port))
+        })?;
+    let peer_addr = tcp
+        .peer_addr()
+        .map_err(|e| CoreError::Network(e.to_string()))?;
+    tcp.set_nodelay(true).ok();
+
+    let (tcp, prefix): (TcpStream, &'static [u8]) = if cfg.smtp_port == 465 {
+        (tcp, b"")
+    } else {
+        (
+            negotiate_starttls(tcp, &hello_name).await?,
+            b"220 STARTTLS\r\n",
+        )
+    };
+    let tls = connector.connect(&cfg.smtp_host, tcp).await?;
+    let stream = Box::new(TrustedSmtpStream::new(tls, peer_addr, prefix));
+    AsyncSmtpConnection::connect_with_transport(stream, &hello_name)
+        .await
+        .map_err(preflight_error)
 }
 
 /// Only failures before message bytes are sent can be retried as offline.
@@ -77,20 +277,26 @@ fn preflight_error(err: lettre::transport::smtp::Error) -> CoreError {
 }
 
 pub(crate) async fn connect(cfg: &AccountConfig, auth: &SmtpAuth) -> Result<AsyncSmtpConnection> {
-    let tls = tls_config(cfg)?;
-    let mut connection = timeout(
-        TIMEOUT,
-        Tokio1Executor::connect(
-            &cfg.smtp_host,
-            cfg.smtp_port,
-            Some(TIMEOUT),
-            &ClientId::default(),
-            &tls,
-        ),
-    )
-    .await
-    .map_err(|_| CoreError::Network("SMTP connection timed out".into()))?
-    .map_err(preflight_error)?;
+    let mut connection = if let Some(pem) = cfg.trusted_certificate.as_deref() {
+        timeout(TIMEOUT, connect_with_trusted_certificate(cfg, pem))
+            .await
+            .map_err(|_| CoreError::Network("SMTP connection timed out".into()))??
+    } else {
+        let tls = tls_config(cfg)?;
+        timeout(
+            TIMEOUT,
+            Tokio1Executor::connect(
+                &cfg.smtp_host,
+                cfg.smtp_port,
+                Some(TIMEOUT),
+                &ClientId::default(),
+                &tls,
+            ),
+        )
+        .await
+        .map_err(|_| CoreError::Network("SMTP connection timed out".into()))?
+        .map_err(preflight_error)?
+    };
     let (secret, mechanisms): (&String, &[Mechanism]) = match auth {
         SmtpAuth::Password(secret) => (secret, &[Mechanism::Plain, Mechanism::Login]),
         SmtpAuth::XOAuth2(secret) => (secret, &[Mechanism::Xoauth2]),
