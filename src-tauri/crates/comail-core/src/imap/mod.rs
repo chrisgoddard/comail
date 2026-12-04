@@ -230,6 +230,7 @@ struct XOAuth2Authenticator {
 ///   connected.").
 /// - Gmail rejects new IMAP sessions during temporary command/bandwidth
 ///   throttling ("Account exceeded command or bandwidth limits.").
+///
 /// Keep these out of `Auth` so the sync actor uses its normal reconnect backoff
 /// instead of pausing indefinitely in `needs_reauth`.
 fn xoauth2_error(detail: String) -> CoreError {
