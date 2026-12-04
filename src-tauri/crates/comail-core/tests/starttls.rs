@@ -75,10 +75,11 @@ fn certificates() -> &'static Certificates {
             let mut p = params(true, expired);
             p.distinguished_name
                 .push(rcgen::DnType::CommonName, "127.0.0.1");
-            // macOS can reject a newly issued 20-year certificate under its
-            // lifetime policy, even with an explicit anchor. Keep the macOS
-            // fixture policy-valid so it exercises the rest of the handshake.
-            if !expired && !cfg!(target_os = "macos") {
+            // Proton Mail Bridge issues a 20-year self-signed CA certificate
+            // (`CA:TRUE`). Verify that explicit account pinning accepts it on
+            // every platform (including macOS, whose platform trust policy
+            // rejects newly issued certificates longer than 825 days).
+            if !expired {
                 p.not_after = p.not_before + time::Duration::days(20 * 365);
             }
             p.subject_alt_names = vec![rcgen::SanType::IpAddress(
@@ -476,6 +477,76 @@ async fn importing_an_expired_bridge_certificate_never_authorizes_credentials() 
             .is_err()
     );
     assert!(!server.await.unwrap());
+}
+
+#[tokio::test]
+async fn bridge_ca_as_server_works_over_implicit_tls() {
+    let (port, server) =
+        imap_server_with_certificate(Server::ImplicitTls, CertificateKind::Bridge).await;
+    let session = imap::connect_with_security(
+        "127.0.0.1",
+        port,
+        credentials(),
+        ImapSecurity::Tls,
+        Some(bridge_certificate()),
+    )
+    .await
+    .expect("20-year Bridge cert over implicit TLS must connect");
+    imap::logout(session).await;
+    assert!(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn smtp_with_trusted_certificate_rejects_missing_starttls_and_response_injection() {
+    // 1. Server omits STARTTLS from EHLO capabilities: client must abort without AUTH.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let no_starttls_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut clear = BufReader::new(stream);
+        write(clear.get_mut(), "220 localhost ESMTP\r\n").await;
+        assert!(read_line(&mut clear).await.starts_with("EHLO "));
+        write(clear.get_mut(), "250-localhost\r\n250 AUTH PLAIN\r\n").await;
+        let next = read_line(&mut clear).await;
+        assert!(
+            next.is_empty(),
+            "SMTP must not send AUTH in cleartext without STARTTLS: {next:?}"
+        );
+    });
+    let mut config = smtp_config(port, Some(bridge_certificate()));
+    config.smtp_host = "127.0.0.1".into();
+    assert!(
+        smtp::test_connection(&config, &smtp::SmtpAuth::Password("test-password".into()))
+            .await
+            .is_err()
+    );
+    no_starttls_server.await.unwrap();
+
+    // 2. Server appends trailing plaintext after 220 STARTTLS (response injection).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let injection_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut clear = BufReader::new(stream);
+        write(clear.get_mut(), "220 localhost ESMTP\r\n").await;
+        assert!(read_line(&mut clear).await.starts_with("EHLO "));
+        write(clear.get_mut(), "250-localhost\r\n250 STARTTLS\r\n").await;
+        assert_eq!(read_line(&mut clear).await, "STARTTLS\r\n");
+        write(clear.get_mut(), "220 begin TLS\r\n250 injected\r\n").await;
+        let next = read_line(&mut clear).await;
+        assert!(
+            next.is_empty(),
+            "SMTP must close after STARTTLS response injection: {next:?}"
+        );
+    });
+    let mut config = smtp_config(port, Some(bridge_certificate()));
+    config.smtp_host = "127.0.0.1".into();
+    assert!(
+        smtp::test_connection(&config, &smtp::SmtpAuth::Password("test-password".into()))
+            .await
+            .is_err()
+    );
+    injection_server.await.unwrap();
 }
 
 /// Read-only check against a running local Bridge. The password comes from stdin.

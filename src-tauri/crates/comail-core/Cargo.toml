@@ -16,7 +16,7 @@ chrono-tz = "0.10"
 
 # email protocols
 async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
-lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls-tls", "tokio1-native-tls", "builder", "pool", "hostname"] }
+lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls-tls", "builder", "pool", "hostname"] }
 # full_encoding pulls in encoding_rs so non-UTF-8 header/body charsets
 # (GB2312/GBK/Big5, Shift-JIS, EUC-KR, ...) decode correctly instead of
 # turning into U+FFFD replacement chars. Default features are empty in 0.11.
@@ -26,12 +26,14 @@ mail-builder = "0.4"
 # TLS
 tokio-rustls = "0.26"
 rustls = "0.23"
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "ring"] }
 webpki-roots = "0.26"
-# Imported local certificates can be CAs used as server certificates (Bridge).
-# Default connections retain rustls; imported trust uses platform validation.
+# Imported local certificates can be CAs used as server certificates (Bridge),
+# including long-lived 20-year self-signed certs that macOS's platform policy
+# rejects. Validate them directly in rustls (WebPKI chain first, then exact
+# DER pin with validity, EKU, SAN, and handshake signature checks).
 pem = "4"
-native-tls = "0.2"
-tokio-native-tls = "0.3"
+x509-parser = "0.18"
 futures = "0.3"
 
 # storage
