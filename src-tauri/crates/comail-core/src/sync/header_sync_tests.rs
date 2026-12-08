@@ -1048,3 +1048,87 @@ async fn gmail_inbox_alias_moves_a_message_first_stored_from_all_mail() {
         .await
         .unwrap();
 }
+
+fn due_header(
+    id: i64,
+    folder_id: Option<i64>,
+    uid: Option<i64>,
+) -> repo::sync_failures::SyncFailure {
+    repo::sync_failures::SyncFailure {
+        id,
+        account_id: 1,
+        stage: "header".into(),
+        folder_id,
+        message_id: None,
+        uid,
+        attempts: 1,
+        next_retry_at: None,
+        last_error: "recovering a previously skipped header".into(),
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+#[test]
+fn header_retry_batch_takes_every_due_uid_in_the_oldest_folder() {
+    let due = [
+        due_header(1, Some(4), Some(70)),
+        due_header(2, Some(4), Some(71)),
+        due_header(3, Some(9), Some(5)),
+        due_header(4, None, Some(6)),
+        due_header(5, Some(4), Some(i64::from(u32::MAX) + 1)),
+        due_header(6, Some(4), Some(72)),
+    ];
+    assert_eq!(
+        HeaderRetryBatch::from_due(&due),
+        HeaderRetryBatch {
+            folder_id: Some(4),
+            rows: vec![(1, 70), (2, 71), (6, 72)],
+            malformed: vec![4, 5],
+        }
+    );
+}
+
+#[tokio::test]
+async fn settling_a_retry_batch_stores_defers_and_clears_each_uid() {
+    let (_dir, ctx, cfg, folder) = fixture().await;
+    ctx.db
+        .write(|conn| {
+            for uid in [7, 8, 9] {
+                repo::sync_failures::record_header(
+                    conn,
+                    1,
+                    uid,
+                    None,
+                    "recovering a previously skipped header",
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let fetched = HeaderFetch {
+        headers: vec![header(7, "Recovered")],
+        unreadable: vec![8],
+    };
+    settle_header_retries(&ctx, &cfg, &folder, &[7, 8, 9], fetched)
+        .await
+        .unwrap();
+    let before = now_ms();
+    ctx.db
+        .read(move |conn| {
+            assert_eq!(
+                repo::messages::by_folder_uid(conn, 1, 7)?.unwrap().subject,
+                "Recovered"
+            );
+            assert!(repo::messages::by_folder_uid(conn, 1, 9)?.is_none());
+            // Only the unreadable UID is left, and it waits for its back-off.
+            assert!(repo::sync_failures::due_headers(conn, 1, before, 10)?.is_empty());
+            let left = repo::sync_failures::due_headers(conn, 1, i64::MAX, 10)?;
+            assert_eq!(left.iter().map(|f| f.uid).collect::<Vec<_>>(), [Some(8)]);
+            assert!(left[0].next_retry_at.unwrap() > before);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

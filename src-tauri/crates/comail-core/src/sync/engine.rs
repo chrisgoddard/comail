@@ -2206,7 +2206,7 @@ async fn run_history_backfill(
         // HISTORY_CHUNK extension - until nothing is left or the connection
         // breaks. One step per pass keeps folders progressing evenly.
         'work: loop {
-            let mut progressed = match retry_one_header_failure(&ctx, &config, &mut session).await {
+            let mut progressed = match retry_header_failures(&ctx, &config, &mut session).await {
                 Ok(progressed) => progressed,
                 Err(e) => {
                     // The retry has been pushed back; go on with the folders.
@@ -2310,57 +2310,99 @@ async fn run_history_backfill(
     }
 }
 
-/// Retry one header that was fetched successfully but could not be parsed or
-/// persisted. The forward scan watermark is allowed to advance because this
-/// durable ledger keeps the UID independently retryable.
-async fn retry_one_header_failure(
+/// Most header retries one work pass takes on. They share one SELECT, one
+/// FETCH and one store, like a history chunk, so a large upgrade repair drains
+/// at the backfill rate rather than one UID (and one UI refresh) per pass.
+const HEADER_RETRY_BATCH: usize = HEADER_CHUNK;
+
+/// Due header retries one pass takes on: the well-formed rows in the folder
+/// of the oldest due row, and the rows that can never be fetched.
+#[derive(Debug, Default, PartialEq)]
+struct HeaderRetryBatch {
+    folder_id: Option<i64>,
+    /// `(sync_failures.id, uid)` pairs in `folder_id`.
+    rows: Vec<(i64, u32)>,
+    /// Rows without a folder or with a UID IMAP can't name.
+    malformed: Vec<i64>,
+}
+
+impl HeaderRetryBatch {
+    fn from_due(due: &[repo::sync_failures::SyncFailure]) -> Self {
+        let mut batch = Self::default();
+        for failure in due {
+            let uid = failure.uid.and_then(|uid| u32::try_from(uid).ok());
+            let (Some(folder_id), Some(uid)) = (failure.folder_id, uid) else {
+                batch.malformed.push(failure.id);
+                continue;
+            };
+            // Rows in other folders wait for a later pass.
+            if *batch.folder_id.get_or_insert(folder_id) == folder_id {
+                batch.rows.push((failure.id, uid));
+            }
+        }
+        batch
+    }
+}
+
+/// Retry headers that were fetched successfully but could not be parsed or
+/// persisted, or that the upgrade repair queued. The forward scan watermark
+/// is allowed to advance because this durable ledger keeps each UID
+/// independently retryable.
+async fn retry_header_failures(
     ctx: &SyncCtx,
     config: &AccountConfig,
     session: &mut Option<Session>,
 ) -> Result<bool> {
     let account_id = config.id;
-    let failure = ctx
+    let due = ctx
         .db
         .read(move |conn| {
-            Ok(
-                repo::sync_failures::due_headers(conn, account_id, now_ms(), 1)?
-                    .into_iter()
-                    .next(),
-            )
+            repo::sync_failures::due_headers(conn, account_id, now_ms(), HEADER_RETRY_BATCH as i64)
         })
         .await?;
-    let Some(failure) = failure else {
+    if due.is_empty() {
         return Ok(false);
-    };
-    let (Some(folder_id), Some(uid)) = (failure.folder_id, failure.uid) else {
-        // Malformed row: drop it rather than retry it forever.
-        let id = failure.id;
+    }
+    let HeaderRetryBatch {
+        folder_id,
+        rows,
+        malformed,
+    } = HeaderRetryBatch::from_due(&due);
+    if !malformed.is_empty() {
+        // Drop them rather than retry them forever.
         ctx.db
             .write(move |conn| {
-                conn.execute("DELETE FROM sync_failures WHERE id = ?1", [id])?;
+                for id in malformed {
+                    conn.execute("DELETE FROM sync_failures WHERE id = ?1", [id])?;
+                }
                 Ok(())
             })
             .await?;
+    }
+    let Some(folder_id) = folder_id else {
         return Ok(true);
     };
-    let result = retry_header(ctx, config, session, folder_id, uid).await;
+    let uids: Vec<u32> = rows.iter().map(|(_, uid)| *uid).collect();
+    let result = retry_headers(ctx, config, session, folder_id, &uids).await;
     if let Err(error) = &result {
-        // Push this retry back before the caller drops the session, so one
-        // message that keeps failing can't hold up every later history pass.
+        // Push these retries back before the caller drops the session, so
+        // messages that keep failing can't hold up every later history pass.
         let detail = error.to_string();
-        let failure_id = failure.id;
         let _ = ctx
             .db
             .write(move |conn| {
-                let retry_at = header_retry_at(conn, folder_id, uid)?;
-                if repo::sync_failures::get(conn, failure_id)?.is_some() {
-                    repo::sync_failures::record_header(
-                        conn,
-                        folder_id,
-                        uid,
-                        Some(retry_at),
-                        &detail,
-                    )?;
+                for (failure_id, uid) in rows {
+                    let uid = i64::from(uid);
+                    let retry_at = header_retry_at(conn, folder_id, uid)?;
+                    if repo::sync_failures::get(conn, failure_id)?.is_some() {
+                        repo::sync_failures::record_header(
+                            conn,
+                            folder_id,
+                            uid,
+                            Some(retry_at),
+                            &detail,
+                        )?;
+                    }
                 }
                 Ok(())
             })
@@ -2369,12 +2411,12 @@ async fn retry_one_header_failure(
     result.map(|()| true)
 }
 
-async fn retry_header(
+async fn retry_headers(
     ctx: &SyncCtx,
     config: &AccountConfig,
     session: &mut Option<Session>,
     folder_id: i64,
-    uid: i64,
+    uids: &[u32],
 ) -> Result<()> {
     let Some(folder) = ctx
         .db
@@ -2382,9 +2424,12 @@ async fn retry_header(
         .await?
     else {
         // The folder is gone: nothing left to retry.
+        let uids = uids.to_vec();
         ctx.db
             .write(move |conn| {
-                repo::sync_failures::clear_header(conn, folder_id, uid)?;
+                for uid in uids {
+                    repo::sync_failures::clear_header(conn, folder_id, uid.into())?;
+                }
                 Ok(())
             })
             .await?;
@@ -2395,29 +2440,47 @@ async fn retry_header(
     }
     let s = session.as_mut().unwrap();
     select_folder_for_remote_read(ctx, s, &folder).await?;
-    let fetched = fetch_headers_tolerant(
-        ctx,
-        config,
-        s,
-        &folder,
-        &[u32::try_from(uid).map_err(|_| CoreError::Imap("invalid header retry UID".into()))?],
-    )
-    .await?;
-    if !fetched.unreadable.is_empty() {
-        return ledger_unreadable_headers(ctx, &folder, fetched.unreadable).await;
+    let fetched = fetch_headers_tolerant(ctx, config, s, &folder, uids).await?;
+    settle_header_retries(ctx, config, &folder, uids, fetched).await
+}
+
+/// Settle retried UIDs from one FETCH in the selected `folder`: store the
+/// headers that came back, push unreadable messages back with back-off, and
+/// clear UIDs the mailbox no longer has.
+async fn settle_header_retries(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    folder: &Folder,
+    requested: &[u32],
+    fetched: HeaderFetch,
+) -> Result<()> {
+    // fetch_headers_tolerant keeps only requested UIDs, and lists as
+    // unreadable only those a UID SEARCH still finds: the rest are gone.
+    let answered: std::collections::HashSet<u32> = fetched
+        .headers
+        .iter()
+        .map(|h| h.uid)
+        .chain(fetched.unreadable.iter().copied())
+        .collect();
+    let gone: Vec<u32> = requested
+        .iter()
+        .copied()
+        .filter(|uid| !answered.contains(uid))
+        .collect();
+    let (thread_ids, _) = store_headers(ctx, config, folder, fetched.headers, None).await?;
+    if !thread_ids.is_empty() {
+        ctx.bus.emit(CoreEvent::MailUpdated { thread_ids });
     }
-    if fetched.headers.is_empty() {
-        // The same selected mailbox confirmed that this UID is no longer present.
-        write_folder_epoch(ctx, &folder, move |conn| {
-            repo::sync_failures::clear_header(conn, folder_id, uid)?;
+    ledger_unreadable_headers(ctx, folder, fetched.unreadable).await?;
+    if !gone.is_empty() {
+        let folder_id = folder.id;
+        write_folder_epoch(ctx, folder, move |conn| {
+            for uid in gone {
+                repo::sync_failures::clear_header(conn, folder_id, uid.into())?;
+            }
             Ok(())
         })
         .await?;
-        return Ok(());
-    }
-    let (thread_ids, _) = store_headers(ctx, config, &folder, fetched.headers, None).await?;
-    if !thread_ids.is_empty() {
-        ctx.bus.emit(CoreEvent::MailUpdated { thread_ids });
     }
     Ok(())
 }
